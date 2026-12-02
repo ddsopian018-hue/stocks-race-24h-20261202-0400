@@ -7,8 +7,8 @@
 // signals bleed the ~30-35 bps round-trip cost, so this bot trades rarely and
 // in small slices: it buys 6% of equity whenever an asset sits >= 30 bps below
 // its 120-bar high, up to 50% of equity per asset, and sells the whole position
-// when the price falls 1.50% from its peak since the last sale. A 30-bar
-// cooldown after a sale stops the buy-stop churn loop. A regime gate blocks
+// when the price falls 1.50% from its peak since the position opened, with a
+// 30-bar cooldown after each sale so it never churns. A regime gate blocks
 // new buys while an asset's 240-bar return is worse than -3% (never catch a
 // falling knife in a one-way slide). Late in the window, if the trade count is
 // still short of the 20-trade guardrail, the dip threshold and cooldown loosen
@@ -72,12 +72,13 @@ await runBars({
     if (state.warmingUp) return [];
     const orders: OrderInput[] = [];
 
-    // Fold this batch's bars into per-asset close history.
+    // Fold this batch's bars into per-asset close history. The trailing peak
+    // is NOT updated here: it tracks the max close since the position opened
+    // (see the per-symbol loop below). A peak carried from before the bot
+    // could trade would stop it out on a dip it never bought into.
     for (const bar of batch.bars) {
       const s = assetState(bar.symbol);
-      const close = BigInt(bar.c);
-      s.closes.push(close);
-      if (s.peak === 0n || close > s.peak) s.peak = close;
+      s.closes.push(BigInt(bar.c));
     }
 
     // Effective thresholds: loosen late if the trade count is short.
@@ -102,6 +103,14 @@ await runBars({
       const close = s.closes[s.closes.length - 1]!;
       const held = state.positions.get(symbol);
       const qty = held === undefined ? 0n : held.qty;
+
+      // Trailing peak: the max close while this position is held; reset to the
+      // current close while flat, so a fresh position trails from its entry.
+      if (qty > 0n) {
+        if (close > s.peak) s.peak = close;
+      } else {
+        s.peak = close;
+      }
 
       // Trailing stop: the whole position goes 1.50% below its peak.
       if (qty > 0n && bpsDown(s.peak, close) >= TRAIL_BPS) {
